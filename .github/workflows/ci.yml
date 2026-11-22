@@ -1,0 +1,36 @@
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  quick-sweep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: |
+          python -m pip install --quiet --upgrade pip
+          pip install mujoco
+          python -c "import mujoco; print('mujoco', mujoco.__version__)"
+      - name: Quick sweep
+        run: python bench/parallel.py --quick --out results/parallel.csv
+      - name: Sanity check the output
+        run: |
+          python - <<'EOF'
+          import csv, pathlib
+          rows = list(csv.DictReader(open('results/parallel.csv')))
+          assert rows, 'no rows produced'
+          modes = {r['mode'] for r in rows}
+          assert {'serial', 'threads', 'processes'} <= modes, modes
+          serial = [r for r in rows if r['mode'] == 'serial']
+          assert len(serial) == 2, f'expected one serial baseline per model, got {len(serial)}'
+          pathlib.Path('results').exists()
+          print(f'ok: {len(rows)} rows, modes={sorted(modes)}')
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parallel-sweep
+          path: results/
