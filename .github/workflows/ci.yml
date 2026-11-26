@@ -13,10 +13,12 @@ jobs:
       - name: Install
         run: |
           python -m pip install --quiet --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt pytest
           python -c "import mujoco; print('mujoco', mujoco.__version__)"
-      - name: Build C++ OpenMP rollout
+      - name: Build C++ OpenMP CLI and shared library
         run: python bench/build_cpp.py --force
+      - name: Test RolloutPool equivalence against Python mj_step
+        run: python -m pytest tests -v
       - name: Quick sweep with checksum verification
         run: python bench/parallel.py --quick --require-cpp --out results/parallel.csv
       - name: Render SVG chart and sanity check output

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile cpp/omp_rollout.cpp against the active Python mujoco package."""
+"""Compile cpp/omp_rollout.cpp into both CLI binary and shared library."""
 from __future__ import annotations
 
 import os
@@ -11,6 +11,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "cpp" / "omp_rollout.cpp"
 OUT = ROOT / "build" / "omp_rollout"
+OUT_LIB = ROOT / "build" / "libomp_rollout.so"
 
 
 def find_compiler() -> str | None:
@@ -50,9 +51,25 @@ def find_mujoco_paths() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path] | Non
     return mj_dir, inc_dir, libs[0]
 
 
+def _common_flags(cxx: str, mj_dir: pathlib.Path, inc_dir: pathlib.Path, lib_path: pathlib.Path) -> list[str]:
+    rpaths = [str(mj_dir)]
+    cxx_lib_dir = pathlib.Path(cxx).resolve().parent.parent / "lib"
+    if cxx_lib_dir.is_dir():
+        rpaths.append(str(cxx_lib_dir))
+    flags = [
+        cxx, "-O3", "-std=c++17", "-fopenmp",
+        f"-I{inc_dir}", str(SRC), f"-L{mj_dir}", f"-l:{lib_path.name}",
+    ]
+    for rp in rpaths:
+        flags.append(f"-Wl,-rpath,{rp}")
+    return flags
+
+
 def build(force: bool = False) -> pathlib.Path | None:
-    """Compile the C++ OpenMP rollout binary if up-to-date build is missing."""
-    if OUT.is_file() and not force and OUT.stat().st_mtime >= SRC.stat().st_mtime:
+    """Compile the C++ OpenMP CLI binary and shared library."""
+    cli_fresh = OUT.is_file() and OUT.stat().st_mtime >= SRC.stat().st_mtime
+    lib_fresh = OUT_LIB.is_file() and OUT_LIB.stat().st_mtime >= SRC.stat().st_mtime
+    if cli_fresh and lib_fresh and not force:
         return OUT
 
     cxx = find_compiler()
@@ -62,27 +79,12 @@ def build(force: bool = False) -> pathlib.Path | None:
 
     mj_dir, inc_dir, lib_path = mj_paths
     OUT.parent.mkdir(parents=True, exist_ok=True)
+    base_cmd = _common_flags(cxx, mj_dir, inc_dir, lib_path)
 
-    rpaths = [str(mj_dir)]
-    cxx_lib_dir = pathlib.Path(cxx).resolve().parent.parent / "lib"
-    if cxx_lib_dir.is_dir():
-        rpaths.append(str(cxx_lib_dir))
-
-    cmd = [
-        cxx,
-        "-O3",
-        "-std=c++17",
-        "-fopenmp",
-        f"-I{inc_dir}",
-        str(SRC),
-        f"-L{mj_dir}",
-        f"-l:{lib_path.name}",
-    ]
-    for rp in rpaths:
-        cmd.append(f"-Wl,-rpath,{rp}")
-    cmd.extend(["-o", str(OUT)])
-
-    subprocess.run(cmd, check=True)
+    if not cli_fresh or force:
+        subprocess.run([*base_cmd, "-o", str(OUT)], check=True)
+    if not lib_fresh or force:
+        subprocess.run([*base_cmd, "-DBUILD_SHARED_LIB", "-shared", "-fPIC", "-o", str(OUT_LIB)], check=True)
     return OUT
 
 
@@ -92,7 +94,7 @@ def main() -> int:
     if out is None:
         print("Skipped C++ build: compiler or mujoco C headers/lib not found.", file=sys.stderr)
         return 1
-    print(f"Built {out}")
+    print(f"Built {OUT} and {OUT_LIB}")
     return 0
 
 
