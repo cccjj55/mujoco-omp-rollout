@@ -73,6 +73,8 @@ class RolloutPool:
             arr0 = np.ascontiguousarray(qpos0, dtype=np.float64)
             if arr0.shape != (n_envs, self.nq):
                 raise ValueError(f"qpos0 must have shape {(n_envs, self.nq)}, got {arr0.shape}")
+            if not np.isfinite(arr0).all():
+                raise ValueError("qpos0 must contain only finite values")
             qpos_in_ptr = arr0.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
         out = np.empty((n_envs, self.nq), dtype=np.float64)

@@ -269,7 +269,8 @@ def main() -> int:
 
             def record(mode: str, workers: int, res: tuple[float, float, float, float]) -> None:
                 best_s, med_s, spr_pct, chk = res
-                if abs(chk - ref_chk) > 1e-3 * max(1.0, abs(ref_chk)):
+                if (not np.isfinite([chk, ref_chk]).all()
+                        or abs(chk - ref_chk) > 1e-3 * max(1.0, abs(ref_chk))):
                     raise RuntimeError(
                         f"Checksum mismatch for {model_name} {mode} w={workers}: got {chk}, expected {ref_chk}"
                     )
