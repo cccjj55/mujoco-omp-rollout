@@ -1,48 +1,48 @@
-# MuJoCo 并行仿真 · 13 个释放角，哪两组没能回到位？
+# MuJoCo parallel rollouts with OpenMP
 
-假设分拣线上的弹簧拨杆每隔 600 ms 接到下一件物料。用简化的单关节模型检查此时拨杆是否回到 ±2° 内。**13 个初始角中有 11 个通过**，从 ±60° 释放时残余角为 ±2.019°。这是一个合成仿真案例，阈值由示例设定，只检查这一时刻的角度，无法据此判断后续是否持续稳定。
+`RolloutPool` runs batches of MuJoCo simulations from Python using a C++17 stepping loop. On an i7-14650HX, 12 OpenMP workers ran 48 single-body trajectories of 4,000 steps each in **17.86 ms**, compared with 198.41 ms for the serial Python loop (11.11×, best of five runs).
 
-[运行示例与 MJCF](bench/return_spring.py) · [逐组结果](docs/return_spring.csv) · [C++ 工作线程](cpp/omp_rollout.cpp) · [Python 测试](tests/test_pool.py)
+[Python API](#python-api) · [Benchmark results](#throughput-benchmark) · [Reproduce the benchmark](#reproduce-the-benchmark) · [C++ implementation](cpp/omp_rollout.cpp)
 
-![13 个初始角在 600 ms 时的回位角。两端超出示例容差，另外 11 组在容差内。](docs/return_spring.png)
+## Return spring simulation
 
-**我做了什么**　把逐步仿真移到 C++17 和 OpenMP。所有线程共用只读模型，每线程复用独立的 `mjData`，Python 一次传入整批初始姿态。这个例子里，4 个线程先正序、再逆序运行同一批任务，验证复用时各工况互不污染。两轮终点都逐项对照串行 `mj_step`，绝对容差 `1e-12` rad，非有限输入提前拒绝。
+A simulated sorting lever has 600 ms to return within ±2° before the next item arrives. **11 of 13 release angles** met the tolerance. Releases at ±60° left residual angles of ±2.019°. This single check on a synthetic hinge model cannot establish sustained stability.
+
+![Lever angle after 600 ms for 13 initial positions. Only the two extreme releases fall outside tolerance.](docs/return_spring.png)
+
+The [example and MJCF model](bench/return_spring.py) use four workers to run all 13 initial positions in forward and reverse order. Reversing the batch checks whether the previous simulation affects the reused state. Both passes match serial `mj_step` within an absolute tolerance of `1e-12` rad for each final angle. The pool rejects nonfinite inputs.
+
+[Per-angle results](docs/return_spring.csv) · [Pool tests](tests/test_pool.py)
+
+Run on Linux or WSL2 with `g++` and OpenMP. The first pool call builds the shared library.
 
 ```bash
-# Linux / WSL2，需 g++ 与 OpenMP
 python -m pip install -r requirements.txt pytest
-python -m bench.return_spring             # 首次调用自动编译，输出逐组 CSV
+python -m bench.return_spring
 python -m pytest tests -v
 ```
 
-## Six execution modes on separate synthetic workloads
+## Python API
 
-The throughput sweep below uses 48 tasks on the 1-body and 12-body models. It measures a separate workload from the lever example. The pool returns terminal positions only. Choose the official rollout API when intermediate states are needed.
-
-![MuJoCo 12-Thread Parallelism: Python GIL vs Process Reuse vs C++ OpenMP](docs/parallel_scaling.svg)
-
-## Python API for `RolloutPool`
-
-If you just want to roll out your own MuJoCo XML across OpenMP threads with per-thread `mjData*`:
+Workers share a read-only `mjModel`. Each worker reuses its own `mjData` buffer. One call passes the full batch of initial positions and returns terminal positions. Use MuJoCo's official rollout API to retain intermediate states.
 
 ```python
 from mujoco_omp_rollout import RolloutPool
-
 from bench.return_spring import XML
 
 with RolloutPool(XML, n_threads=4) as pool:
     qpos_final, elapsed_s = pool.step(n_envs=48, n_steps=4000)
 ```
 
-`RolloutPool` compiles `cpp/omp_rollout.cpp` into a shared library against your active `pip install mujoco`
-headers and shared lib, keeping one read-only `mjModel*` and thread-local `mjData*` buffers.
+The build links `cpp/omp_rollout.cpp` against the headers and shared library in the active MuJoCo Python installation.
 
-## Benchmark: 6 execution modes, same physics
+## Throughput benchmark
 
-Every mode starts from identical `qpos[0] = 0.25` and is checked for final-state `qpos` checksum
-against `serial` using a tolerance of `1e-3 * max(1, abs(reference))`. The separate tests above compare individual coordinates.
+The benchmark uses separate synthetic models with one and twelve bodies. All six modes start from `qpos[0] = 0.25`. The harness compares each final `qpos` checksum with the serial baseline using a tolerance of `1e-3 * max(1, abs(reference))`. The spring test above checks individual coordinates.
 
-| mode | what it does |
+![CPU throughput across Python threads, processes, MuJoCo rollout and C++ OpenMP](docs/parallel_scaling.svg)
+
+| Mode | Implementation |
 | --- | --- |
 | `serial` | 1 process, pre-built `MjModel`/`MjData` reused across tasks (Python loop baseline) |
 | `threads` | `ThreadPoolExecutor` with thread-local pre-built `MjModel`/`MjData` (Python step loop) |
@@ -51,18 +51,18 @@ against `serial` using a tolerance of `1e-3 * max(1, abs(reference))`. The separ
 | `mj_rollout` | MuJoCo's official multi-threaded C++ `mujoco.rollout.rollout` (records full trajectory) |
 | `cpp_openmp` | Custom C++17 + OpenMP threadpool over per-thread `mjData*` (native loop) |
 
-### Results (`i7-14650HX`, 12 visible threads, WSL2, MuJoCo 4.0.1, gcc 16.2.0)
+### Measurement conditions
 
-48 tasks per configuration, best of 5 timed runs after an untimed warmup.
+Intel Core i7-14650HX, 12 visible threads, WSL2, MuJoCo 4.0.1 and GCC 16.2.0. Each configuration runs 48 tasks. Tables show the best of five timed runs after an untimed warmup. Ratios use the serial Python loop as the baseline. Throughput counts environment steps per second.
 
-**Small work per task (200 steps/task · 9,600 env-steps) — overhead regime**
+### 200 steps per task (9,600 environment steps)
 
 | model | py `serial` | `threads` w=12 | `proc_cold` w=12 | `proc_reuse` w=12 | `mj_rollout` w=12 | `cpp_openmp` w=4 | `cpp_openmp` w=12 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `1body` | 10.50 ms (914k/s) | 188.97 ms (**0.06×**) | 25.45 ms (0.41×) | 6.93 ms (1.52×) | 1.74 ms (6.02×) | **1.08 ms (9.76× · 8.93M/s)** | 7.97 ms (1.32×) |
 | `12body` | 64.10 ms (150k/s) | 196.74 ms (**0.33×**) | 35.95 ms (1.78×) | 13.46 ms (4.76×) | 11.08 ms (5.79×) | 16.25 ms (3.95×) | **10.42 ms (6.15× · 921k/s)** |
 
-**Large work per task (4,000 steps/task · 192,000 env-steps) — compute regime**
+### 4,000 steps per task (192,000 environment steps)
 
 | model | py `serial` | `cpp_openmp` w=1 | `threads` w=4 | `threads` w=12 | `proc_cold` w=12 | `proc_reuse` w=12 | `mj_rollout` w=12 | `cpp_openmp` w=12 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -75,17 +75,18 @@ against `serial` using a tolerance of `1e-3 * max(1, abs(reference))`. The separ
 - At 12 workers the same case took 17.86 ms using OpenMP and 29.80 ms using official rollout. The latter also records the full trajectory. At 12 bodies the official path led by 12 ms.
 - For the 200-step single-body batch, four OpenMP workers took 1.08 ms versus 7.97 ms for twelve. Sweep worker counts at the target batch size before choosing a default.
 
-## Reproduce
+## Reproduce the benchmark
 
 ```bash
-pip install -r requirements.txt pytest
-python bench/build_cpp.py              # builds CLI + build/libomp_rollout.so
-python -m pytest tests -v              # checks RolloutPool matches Python mj_step element-by-element
-python bench/parallel.py --out results/parallel.csv
-python scripts/plot_svg.py             # regenerates docs/parallel_scaling.svg
+python -m pip install -r requirements.txt pytest
+python bench/build_cpp.py
+python -m pytest tests -v
+python bench/parallel.py --reps 5 --require-cpp --out results/parallel.csv
+python scripts/plot_svg.py
 ```
 
-## Attribution & License
+The build produces the CLI and `build/libomp_rollout.so`. The [plot script](scripts/plot_svg.py) regenerates `docs/parallel_scaling.svg`.
 
-Architecture patterns studied from `google-deepmind/mujoco`, `google-deepmind/mujoco_mpc`, and
-`sail-sg/envpool` are documented in [NOTICE.md](NOTICE.md). MIT License.
+## Attribution and license
+
+See [NOTICE.md](NOTICE.md) for architectural references to `google-deepmind/mujoco`, `google-deepmind/mujoco_mpc` and `sail-sg/envpool`. MIT License.
